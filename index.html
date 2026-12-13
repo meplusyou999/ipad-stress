@@ -200,6 +200,7 @@
     let startTime = 0;
     let glState = null;
     let wgState = null;
+    let wgPumpPromise = null;
 
     function setStatus(msg, isErr = false) {
       statusEl.textContent = msg;
@@ -437,11 +438,31 @@
       return state;
     }
 
+    async function withTimeout(promise, ms, label) {
+      let timer;
+      return Promise.race([
+        promise,
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error(label + ' 超时')), ms);
+        })
+      ]).finally(() => clearTimeout(timer));
+    }
+
     async function initWebGPU() {
       if (!('gpu' in navigator)) return null;
-      const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
+      wgStat.textContent = '请求Adapter…';
+      const adapter = await withTimeout(
+        navigator.gpu.requestAdapter({ powerPreference: 'high-performance' }),
+        8000,
+        'requestAdapter'
+      );
       if (!adapter) return null;
-      const device = await adapter.requestDevice();
+
+      wgStat.textContent = '请求Device…';
+      const device = await withTimeout(adapter.requestDevice(), 8000, 'requestDevice');
+      device.addEventListener('uncapturederror', (ev) => {
+        setStatus('WebGPU 校验错误: ' + (ev.error?.message || ev.error), true);
+      });
       device.lost.then((info) => {
         if (running) {
           wgStat.textContent = '设备重置';
@@ -449,10 +470,17 @@
         }
       });
 
-      const ELEMENTS = 1024 * 1024; // 1M vec4<f32> = 16MB 显存缓冲
+      wgStat.textContent = '编译Shader…';
+      device.pushErrorScope('validation');
+
+      const ELEMENTS = 512 * 1024; // 512K vec4<f32> = 8MB 显存缓冲
       const storageBuf = device.createBuffer({
         size: ELEMENTS * 16,
-        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST
+      });
+      const stagingBuf = device.createBuffer({
+        size: 16,
+        usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST
       });
       const paramBuf = device.createBuffer({
         size: 16,
@@ -507,52 +535,61 @@
         ]
       });
 
-      return { device, pipeline, bindGroup, paramBuf, workgroups: ELEMENTS / 256, elements: ELEMENTS };
+      const valErr = await device.popErrorScope();
+      if (valErr) throw new Error(valErr.message);
+
+      return { device, pipeline, bindGroup, paramBuf, storageBuf, stagingBuf, workgroups: ELEMENTS / 256, elements: ELEMENTS };
     }
 
     async function pumpWebGPU() {
+      if (wgPumpPromise) await wgPumpPromise;
+      let releasePump;
+      wgPumpPromise = new Promise((r) => { releasePump = r; });
       try {
         if (!wgState) wgState = await initWebGPU();
         if (!wgState) {
           wgStat.textContent = window.isSecureContext ? '不支持(走WebGL2)' : '需HTTPS(走WebGL2)';
           return;
         }
-        const { device, pipeline, bindGroup, paramBuf, workgroups, elements } = wgState;
+        const { device, pipeline, bindGroup, paramBuf, storageBuf, stagingBuf, workgroups, elements } = wgState;
         const paramBufData = new ArrayBuffer(16);
         const u32View = new Uint32Array(paramBufData);
         const f32View = new Float32Array(paramBufData);
 
-        const submitOne = (seed) => {
+        wgStat.textContent = 'GPU计算中…';
+        let seed = 1;
+        while (running && webgpuEnable.checked) {
           const iters = Number(wgItersInput.value);
           u32View[0] = iters;
-          f32View[1] = seed;
+          f32View[1] = seed++;
           device.queue.writeBuffer(paramBuf, 0, paramBufData);
+
           const enc = device.createCommandEncoder();
           const pass = enc.beginComputePass();
           pass.setPipeline(pipeline);
           pass.setBindGroup(0, bindGroup);
           pass.dispatchWorkgroups(workgroups);
+          pass.dispatchWorkgroups(workgroups);
           pass.end();
+          enc.copyBufferToBuffer(storageBuf, 0, stagingBuf, 0, 16);
           device.queue.submit([enc.finish()]);
-          return iters * elements * 64; // 8 vec4 * 2 ops * 4 lanes = 64 FLOPs/iter
-        };
 
-        let seed = 1;
-        // 真双缓冲排队：先绑定上一批的完成事件，再提交下一批，GPU 队列永不空转
-        let pendingFlops = submitOne(seed++);
-        let pendingDone = device.queue.onSubmittedWorkDone();
-        while (running && webgpuEnable.checked) {
-          const nextFlops = submitOne(seed++);
-          const nextDone = device.queue.onSubmittedWorkDone();
-          await pendingDone;
-          wgFlops += pendingFlops;
-          wgDispatches++;
-          pendingFlops = nextFlops;
-          pendingDone = nextDone;
+          await withTimeout(stagingBuf.mapAsync(GPUMapMode.READ), 10000, 'GPU执行');
+          sink += new Float32Array(stagingBuf.getMappedRange())[0];
+          stagingBuf.unmap();
+
+          wgFlops += iters * elements * 64 * 2;
+          wgDispatches += 2;
         }
       } catch (err) {
         wgStat.textContent = '错误';
         setStatus('WebGPU 异常: ' + err.message, true);
+      } finally {
+        if (wgState?.stagingBuf?.mapState === 'mapped') {
+          try { wgState.stagingBuf.unmap(); } catch (_) {}
+        }
+        releasePump();
+        wgPumpPromise = null;
       }
     }
 
