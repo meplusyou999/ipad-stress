@@ -112,8 +112,8 @@
     <div class="card controls">
       <div class="row">
         <label><input type="checkbox" id="cpuEnable" checked /> CPU 压测（SIMD + 内存）</label>
-        <label>线程数: <span id="threadsVal">12</span>
-          <input type="range" id="threads" min="1" max="32" value="12" />
+        <label>线程数: <span id="threadsVal">8</span>
+          <input type="range" id="threads" min="1" max="16" value="8" />
         </label>
       </div>
       <div class="row">
@@ -123,21 +123,21 @@
         </label>
       </div>
       <div class="row">
-        <label><input type="checkbox" id="webglEnable" checked /> WebGL2 4×MRT（光栅/带宽）</label>
+        <label><input type="checkbox" id="webglEnable" /> WebGL2 4×MRT（无WebGPU时备选）</label>
         <label>分辨率:
           <select id="gpuRes">
             <option value="1280x720">720p</option>
-            <option value="2560x1440" selected>2K (2560×1440)</option>
-            <option value="3840x2160">4K (3840×2160)</option>
+            <option value="1920x1080" selected>1080p (1920×1080)</option>
+            <option value="2560x1440">2K (2560×1440)</option>
           </select>
         </label>
       </div>
       <div class="row">
-        <label>GL 渲染遍数: <span id="glDrawsVal">12</span>
-          <input type="range" id="glDraws" min="1" max="48" value="12" />
+        <label>GL 渲染遍数: <span id="glDrawsVal">6</span>
+          <input type="range" id="glDraws" min="1" max="24" value="6" />
         </label>
-        <label>GL Shader 迭代: <span id="glItersVal">384</span>
-          <input type="range" id="glIters" min="64" max="1536" step="64" value="384" />
+        <label>GL Shader 迭代: <span id="glItersVal">256</span>
+          <input type="range" id="glIters" min="64" max="1024" step="64" value="256" />
         </label>
       </div>
       <div class="btns">
@@ -226,6 +226,8 @@
     applyRes();
 
     const hasWebGPU = 'gpu' in navigator;
+    // 有 WebGPU 时默认关闭高耗能 WebGL2，防止两者争抢 Safari GPUProcess 导致看门狗崩溃
+    webglEnable.checked = !hasWebGPU;
     capsEl.textContent = `逻辑核心(Safari上报): ${cores} | WebGPU: ${hasWebGPU ? '支持' : (window.isSecureContext ? '不支持' : '需HTTPS')} | WebAssembly: ${typeof WebAssembly !== 'undefined' ? '支持' : '不支持'}`;
 
     // Worker 内同时运行：1) 8路独立 Wasm SIMD (v128 f32x4) FMA 2) 8MB 步进内存冲击穿透 L2
@@ -280,21 +282,22 @@
         }
       } catch (_) {}
 
-      // 8MB 内存块，步长 32 int32 (128B Apple Silicon 缓存行)，穿透 L1/L2 制造内存压力
-      const mem = new Int32Array(2 * 1024 * 1024);
+      // 4MB 内存块，步长 32 int32 (128B Apple Silicon 缓存行)，穿透缓存同时避免多核内存超限被 Jetsam 杀掉
+      const mem = new Int32Array(1024 * 1024);
       for (let i = 0; i < mem.length; i += 32) mem[i] = i;
 
       let a0 = 1.01, a1 = 1.02, a2 = 1.03, a3 = 1.04, a4 = 1.05, a5 = 1.06, a6 = 1.07, a7 = 1.08;
-      const SIMD_ITERS = 300000;
+      const SIMD_ITERS = 2000000;
       const FLOPS_PER_SIMD_CALL = SIMD_ITERS * 256; // 4 unroll * 8 vec4 * 8 flops
       let memPos = 0;
+      let accFlops = 0;
+      let accChk = 0;
+      let lastReport = performance.now();
 
       while (true) {
-        let flops = 0;
-        let chk = 0;
         if (simdRun) {
-          chk += simdRun(SIMD_ITERS);
-          flops += FLOPS_PER_SIMD_CALL;
+          accChk += simdRun(SIMD_ITERS);
+          accFlops += FLOPS_PER_SIMD_CALL;
         } else {
           for (let i = 0; i < 400000; i++) {
             a0 = a0 * 0.9999981 + 0.0000019;
@@ -306,16 +309,24 @@
             a6 = a6 * 0.9999987 + 0.0000013;
             a7 = a7 * 0.9999988 + 0.0000012;
           }
-          chk += a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7;
-          flops += 400000 * 16;
+          accChk += a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7;
+          accFlops += 400000 * 16;
         }
         // 每轮扫一遍缓存行读写
         for (let k = 0; k < 16384; k++) {
           memPos = (memPos + 32) & (mem.length - 1);
           mem[memPos] = (mem[memPos] + 1) | 0;
         }
-        chk += mem[memPos];
-        self.postMessage([flops, chk, !!simdRun]);
+        accChk += mem[memPos];
+
+        // 节流：每 250ms 汇报一次，避免高频 postMessage 撑爆 Safari IPC 队列导致标签页崩溃
+        const now = performance.now();
+        if (now - lastReport >= 250) {
+          self.postMessage([accFlops, accChk, !!simdRun]);
+          accFlops = 0;
+          accChk = 0;
+          lastReport = now;
+        }
       }
     `;
 
@@ -473,7 +484,7 @@
       wgStat.textContent = '编译Shader…';
       device.pushErrorScope('validation');
 
-      const ELEMENTS = 512 * 1024; // 512K vec4<f32> = 8MB 显存缓冲
+      const ELEMENTS = 256 * 1024; // 256K vec4<f32> = 4MB 显存缓冲，单批 ~10-40ms 不触发看门狗
       const storageBuf = device.createBuffer({
         size: ELEMENTS * 16,
         usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST
@@ -684,7 +695,7 @@
         if (webgpuEnable.checked && wgDispatches > 0) {
           wgStat.textContent = (wgFlops / 1e9).toFixed(0) + ` GF/s (${wgDispatches}/s)`;
         }
-        fpsStat.textContent = frameCount + ' FPS';
+        fpsStat.textContent = webglEnable.checked ? (frameCount + ' FPS') : '已由WebGPU接管';
         timeStat.textContent = elapsed + 's';
         cpuFlops = 0;
         wgFlops = 0;
@@ -714,13 +725,13 @@
 
     extremeBtn.addEventListener('click', () => {
       cpuEnable.checked = true;
-      webgpuEnable.checked = true;
-      webglEnable.checked = true;
-      threadsInput.value = 16; threadsVal.textContent = '16';
+      webgpuEnable.checked = hasWebGPU;
+      webglEnable.checked = !hasWebGPU;
+      threadsInput.value = 8; threadsVal.textContent = '8';
       wgItersInput.value = 1024; wgItersVal.textContent = '1024';
-      gpuResSelect.value = '3840x2160'; applyRes();
-      glDrawsInput.value = 16; glDrawsVal.textContent = '16';
-      glItersInput.value = 512; glItersVal.textContent = '512';
+      gpuResSelect.value = '2560x1440'; applyRes();
+      glDrawsInput.value = 8; glDrawsVal.textContent = '8';
+      glItersInput.value = 384; glItersVal.textContent = '384';
       start();
     });
 
