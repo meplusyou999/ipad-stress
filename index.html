@@ -1,0 +1,694 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>iPad CPU / GPU 极限压力测试</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0f1117;
+      --card: #181c26;
+      --border: #2a3142;
+      --text: #eef2f8;
+      --muted: #9aa4b8;
+      --accent: #3b82f6;
+      --hot: #f97316;
+      --danger: #ef4444;
+      --ok: #22c55e;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 16px;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.45;
+    }
+    .wrap { max-width: 760px; margin: 0 auto; display: grid; gap: 12px; }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 14px 16px;
+    }
+    h1 { font-size: 1.22rem; margin: 0 0 6px; }
+    p.note { margin: 0; font-size: 0.85rem; color: var(--muted); }
+    .warn {
+      margin-top: 8px;
+      padding: 8px 10px;
+      border-radius: 8px;
+      background: rgba(239, 68, 68, 0.12);
+      border: 1px solid rgba(239, 68, 68, 0.35);
+      font-size: 0.82rem;
+      color: #fecaca;
+    }
+    .controls { display: grid; gap: 10px; }
+    .row { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+    label { font-size: 0.9rem; display: flex; align-items: center; gap: 8px; }
+    input[type="range"] { width: 150px; }
+    select {
+      background: #11141c;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 4px 8px;
+      font-size: 0.88rem;
+    }
+    .btns { display: flex; gap: 8px; flex-wrap: wrap; }
+    button {
+      flex: 1;
+      min-width: 110px;
+      padding: 11px 14px;
+      border: 0;
+      border-radius: 10px;
+      font-size: 0.96rem;
+      font-weight: 600;
+      cursor: pointer;
+      color: #fff;
+    }
+    #startBtn { background: var(--accent); }
+    #extremeBtn { background: var(--hot); }
+    #stopBtn { background: var(--danger); }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    .stats {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
+      gap: 10px;
+    }
+    .stat {
+      background: #11141c;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px;
+    }
+    .stat .k { font-size: 0.76rem; color: var(--muted); }
+    .stat .v { font-size: 1.08rem; font-weight: 700; margin-top: 2px; font-variant-numeric: tabular-nums; }
+    canvas {
+      width: 100%;
+      height: 180px;
+      display: block;
+      background: #000;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+    }
+    #status { font-size: 0.84rem; color: var(--ok); margin-top: 4px; min-height: 1.2em; }
+    #caps { font-size: 0.8rem; color: var(--muted); margin-top: 4px; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="card">
+      <h1>iPad CPU / GPU 极限压力测试</h1>
+      <p class="note">
+        CPU：Wasm SIMD（128-bit 向量 FMA）+ 多线程内存带宽冲击；GPU：WebGPU Compute（绕过刷新率连续提交）+ WebGL2 4×MRT 渲染。
+      </p>
+      <div class="warn">
+        注意：极限模式会迅速拉高 M1 芯片功耗与发热，可能触发降频或 Safari 保护性重置；请确保散热并保持电量充足。
+      </div>
+    </div>
+
+    <div class="card controls">
+      <div class="row">
+        <label><input type="checkbox" id="cpuEnable" checked /> CPU 压测（SIMD + 内存）</label>
+        <label>线程数: <span id="threadsVal">12</span>
+          <input type="range" id="threads" min="1" max="32" value="12" />
+        </label>
+      </div>
+      <div class="row">
+        <label><input type="checkbox" id="webgpuEnable" checked /> WebGPU Compute（主力算力）</label>
+        <label>Compute 迭代: <span id="wgItersVal">512</span>
+          <input type="range" id="wgIters" min="64" max="2048" step="64" value="512" />
+        </label>
+      </div>
+      <div class="row">
+        <label><input type="checkbox" id="webglEnable" checked /> WebGL2 4×MRT（光栅/带宽）</label>
+        <label>分辨率:
+          <select id="gpuRes">
+            <option value="1280x720">720p</option>
+            <option value="2560x1440" selected>2K (2560×1440)</option>
+            <option value="3840x2160">4K (3840×2160)</option>
+          </select>
+        </label>
+      </div>
+      <div class="row">
+        <label>GL 渲染遍数: <span id="glDrawsVal">12</span>
+          <input type="range" id="glDraws" min="1" max="48" value="12" />
+        </label>
+        <label>GL Shader 迭代: <span id="glItersVal">384</span>
+          <input type="range" id="glIters" min="64" max="1536" step="64" value="384" />
+        </label>
+      </div>
+      <div class="btns">
+        <button id="startBtn">开始压测</button>
+        <button id="extremeBtn">极限烤机预设</button>
+        <button id="stopBtn" disabled>停止</button>
+      </div>
+      <div id="status">就绪（手动点击开始）</div>
+      <div id="caps">引擎检测中…</div>
+    </div>
+
+    <div class="card stats">
+      <div class="stat"><div class="k">CPU 算力</div><div class="v" id="cpuStat">0 GFLOPS</div></div>
+      <div class="stat"><div class="k">WebGPU Compute</div><div class="v" id="wgStat">待机</div></div>
+      <div class="stat"><div class="k">WebGL2 帧率</div><div class="v" id="fpsStat">0 FPS</div></div>
+      <div class="stat"><div class="k">已运行</div><div class="v" id="timeStat">0s</div></div>
+    </div>
+
+    <div class="card">
+      <canvas id="glCanvas" width="2560" height="1440"></canvas>
+    </div>
+  </div>
+
+  <script>
+    const cores = navigator.hardwareConcurrency || 4;
+    const cpuEnable = document.getElementById('cpuEnable');
+    const webgpuEnable = document.getElementById('webgpuEnable');
+    const webglEnable = document.getElementById('webglEnable');
+    const threadsInput = document.getElementById('threads');
+    const threadsVal = document.getElementById('threadsVal');
+    const wgItersInput = document.getElementById('wgIters');
+    const wgItersVal = document.getElementById('wgItersVal');
+    const gpuResSelect = document.getElementById('gpuRes');
+    const glDrawsInput = document.getElementById('glDraws');
+    const glDrawsVal = document.getElementById('glDrawsVal');
+    const glItersInput = document.getElementById('glIters');
+    const glItersVal = document.getElementById('glItersVal');
+    const startBtn = document.getElementById('startBtn');
+    const extremeBtn = document.getElementById('extremeBtn');
+    const stopBtn = document.getElementById('stopBtn');
+    const statusEl = document.getElementById('status');
+    const capsEl = document.getElementById('caps');
+    const cpuStat = document.getElementById('cpuStat');
+    const wgStat = document.getElementById('wgStat');
+    const fpsStat = document.getElementById('fpsStat');
+    const timeStat = document.getElementById('timeStat');
+    const canvas = document.getElementById('glCanvas');
+
+    let workers = [];
+    let workerBlobUrl = null;
+    let running = false;
+    let rafId = 0;
+    let statTimer = 0;
+    let cpuFlops = 0;
+    let cpuModeTag = '';
+    let wgFlops = 0;
+    let wgDispatches = 0;
+    let sink = 0;
+    let frameCount = 0;
+    let startTime = 0;
+    let glState = null;
+    let wgState = null;
+
+    function setStatus(msg, isErr = false) {
+      statusEl.textContent = msg;
+      statusEl.style.color = isErr ? '#f87171' : '#22c55e';
+    }
+
+    window.addEventListener('error', (e) => {
+      setStatus('脚本异常: ' + e.message, true);
+    });
+
+    threadsInput.oninput = () => { threadsVal.textContent = threadsInput.value; };
+    wgItersInput.oninput = () => { wgItersVal.textContent = wgItersInput.value; };
+    glDrawsInput.oninput = () => { glDrawsVal.textContent = glDrawsInput.value; };
+    glItersInput.oninput = () => { glItersVal.textContent = glItersInput.value; };
+
+    const applyRes = () => {
+      const [w, h] = gpuResSelect.value.split('x').map(Number);
+      canvas.width = w;
+      canvas.height = h;
+      if (glState) rebuildFBO(glState, w, h);
+    };
+    gpuResSelect.onchange = applyRes;
+    applyRes();
+
+    const hasWebGPU = 'gpu' in navigator;
+    capsEl.textContent = `逻辑核心(Safari上报): ${cores} | WebGPU: ${hasWebGPU ? '支持' : (window.isSecureContext ? '不支持' : '需HTTPS')} | WebAssembly: ${typeof WebAssembly !== 'undefined' ? '支持' : '不支持'}`;
+
+    // Worker 内同时运行：1) 8路独立 Wasm SIMD (v128 f32x4) FMA 2) 8MB 步进内存冲击穿透 L2
+    const workerCode = `
+      function buildSimdWasm() {
+        const f32 = (n) => {
+          const b = new ArrayBuffer(4);
+          new DataView(b).setFloat32(0, n, true);
+          return [...new Uint8Array(b)];
+        };
+        const v128 = (a, b, c, d) => [0xfd, 0x0c, ...f32(a), ...f32(b), ...f32(c), ...f32(d)];
+        const uleb = (n) => {
+          const out = [];
+          do { let b = n & 0x7f; n >>>= 7; if (n) b |= 0x80; out.push(b); } while (n);
+          return out;
+        };
+        const sec = (id, body) => [id, ...uleb(body.length), ...body];
+
+        const body = [1, 10, 0x7b]; // locals 1..8 accumulators, 9=cMul, 10=cAdd
+        for (let k = 1; k <= 8; k++) {
+          body.push(...v128(1 + k * 0.01, 1.1 + k * 0.01, 1.2 + k * 0.01, 1.3 + k * 0.01), 0x21, k);
+        }
+        body.push(...v128(0.9999981, 0.9999983, 0.9999985, 0.9999987), 0x21, 9);
+        body.push(...v128(0.0000019, 0.0000017, 0.0000015, 0.0000013), 0x21, 10);
+        body.push(0x02, 0x40, 0x03, 0x40); // block, loop
+        body.push(0x20, 0x00, 0x41, 0x00, 0x4d, 0x0d, 0x01); // if iters <= 0 break
+        for (let u = 0; u < 4; u++) {
+          for (let k = 1; k <= 8; k++) {
+            body.push(0x20, k, 0x20, 9, 0xfd, 0xe6, 0x01); // f32x4.mul
+            body.push(0x20, 10, 0xfd, 0xe4, 0x01, 0x21, k);  // f32x4.add
+          }
+        }
+        body.push(0x20, 0x00, 0x41, 0x01, 0x6b, 0x22, 0x00, 0x0d, 0x00); // iters-- ; br_if 0
+        body.push(0x0b, 0x0b, 0x20, 0x01);
+        for (let k = 2; k <= 8; k++) body.push(0x20, k, 0xfd, 0xe4, 0x01);
+        body.push(0xfd, 0x1f, 0x00, 0x0b); // extract_lane 0, end
+
+        return new Uint8Array([
+          0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+          ...sec(1, [1, 0x60, 1, 0x7f, 1, 0x7d]),
+          ...sec(3, [1, 0]),
+          ...sec(7, [1, 3, 0x72, 0x75, 0x6e, 0x00, 0]),
+          ...sec(10, [1, ...uleb(body.length), ...body])
+        ]);
+      }
+
+      let simdRun = null;
+      try {
+        const bytes = buildSimdWasm();
+        if (typeof WebAssembly !== 'undefined' && WebAssembly.validate(bytes)) {
+          simdRun = new WebAssembly.Instance(new WebAssembly.Module(bytes)).exports.run;
+        }
+      } catch (_) {}
+
+      // 8MB 内存块，步长 32 int32 (128B Apple Silicon 缓存行)，穿透 L1/L2 制造内存压力
+      const mem = new Int32Array(2 * 1024 * 1024);
+      for (let i = 0; i < mem.length; i += 32) mem[i] = i;
+
+      let a0 = 1.01, a1 = 1.02, a2 = 1.03, a3 = 1.04, a4 = 1.05, a5 = 1.06, a6 = 1.07, a7 = 1.08;
+      const SIMD_ITERS = 300000;
+      const FLOPS_PER_SIMD_CALL = SIMD_ITERS * 256; // 4 unroll * 8 vec4 * 8 flops
+      let memPos = 0;
+
+      while (true) {
+        let flops = 0;
+        let chk = 0;
+        if (simdRun) {
+          chk += simdRun(SIMD_ITERS);
+          flops += FLOPS_PER_SIMD_CALL;
+        } else {
+          for (let i = 0; i < 400000; i++) {
+            a0 = a0 * 0.9999981 + 0.0000019;
+            a1 = a1 * 0.9999982 + 0.0000018;
+            a2 = a2 * 0.9999983 + 0.0000017;
+            a3 = a3 * 0.9999984 + 0.0000016;
+            a4 = a4 * 0.9999985 + 0.0000015;
+            a5 = a5 * 0.9999986 + 0.0000014;
+            a6 = a6 * 0.9999987 + 0.0000013;
+            a7 = a7 * 0.9999988 + 0.0000012;
+          }
+          chk += a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7;
+          flops += 400000 * 16;
+        }
+        // 每轮扫一遍缓存行读写
+        for (let k = 0; k < 16384; k++) {
+          memPos = (memPos + 32) & (mem.length - 1);
+          mem[memPos] = (mem[memPos] + 1) | 0;
+        }
+        chk += mem[memPos];
+        self.postMessage([flops, chk, !!simdRun]);
+      }
+    `;
+
+    function rebuildFBO(state, w, h) {
+      const { gl, fbo, fboTex } = state;
+      gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+      for (let i = 0; i < 4; i++) {
+        gl.bindTexture(gl.TEXTURE_2D, fboTex[i]);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0 + i, gl.TEXTURE_2D, fboTex[i], 0);
+      }
+      gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1, gl.COLOR_ATTACHMENT2, gl.COLOR_ATTACHMENT3]);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    }
+
+    function initGL() {
+      const gl = canvas.getContext('webgl2', {
+        powerPreference: 'high-performance',
+        antialias: false,
+        preserveDrawingBuffer: false
+      });
+      if (!gl) return null;
+
+      const vsSrc = `#version 300 es
+        in vec2 aPos;
+        out vec2 vUv;
+        void main() {
+          vUv = aPos * 0.5 + 0.5;
+          gl_Position = vec4(aPos, 0.0, 1.0);
+        }`;
+
+      // 8路并行 vec4 FMA（纯 ALU 满载）+ 4x MRT 多目标输出
+      const fsSrc = `#version 300 es
+        precision highp float;
+        in vec2 vUv;
+        uniform float uTime;
+        uniform int uIters;
+        uniform float uScale;
+        layout(location = 0) out vec4 o0;
+        layout(location = 1) out vec4 o1;
+        layout(location = 2) out vec4 o2;
+        layout(location = 3) out vec4 o3;
+        void main() {
+          vec4 a0 = vec4(vUv, uTime * 0.1, 1.0);
+          vec4 a1 = a0 * 1.01 + 0.13;
+          vec4 a2 = a0 * 1.02 + 0.27;
+          vec4 a3 = a0 * 1.03 + 0.41;
+          vec4 a4 = a0 * 1.04 + 0.55;
+          vec4 a5 = a0 * 1.05 + 0.69;
+          vec4 a6 = a0 * 1.06 + 0.83;
+          vec4 a7 = a0 * 1.07 + 0.97;
+          const vec4 m = vec4(0.9999981, 0.9999983, 0.9999985, 0.9999987);
+          const vec4 c = vec4(0.0000019, 0.0000017, 0.0000015, 0.0000013);
+          for (int i = 0; i < 1536; i++) {
+            if (i >= uIters) break;
+            a0 = a0 * m + c;
+            a1 = a1 * m + c;
+            a2 = a2 * m + c;
+            a3 = a3 * m + c;
+            a4 = a4 * m + c;
+            a5 = a5 * m + c;
+            a6 = a6 * m + c;
+            a7 = a7 * m + c;
+          }
+          o0 = vec4(fract((a0 + a1).rgb * 7.3) * uScale, 1.0);
+          o1 = vec4(fract((a2 + a3).rgb * 5.9) * uScale, 1.0);
+          o2 = vec4(fract((a4 + a5).rgb * 4.7) * uScale, 1.0);
+          o3 = vec4(fract((a6 + a7).rgb * 3.1) * uScale, 1.0);
+        }`;
+
+      const compile = (type, src) => {
+        const s = gl.createShader(type);
+        gl.shaderSource(s, src);
+        gl.compileShader(s);
+        if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+          throw new Error(gl.getShaderInfoLog(s) || 'Shader compile error');
+        }
+        return s;
+      };
+
+      const prog = gl.createProgram();
+      gl.attachShader(prog, compile(gl.VERTEX_SHADER, vsSrc));
+      gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, fsSrc));
+      gl.linkProgram(prog);
+      if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+        throw new Error(gl.getProgramInfoLog(prog) || 'Program link error');
+      }
+
+      const buf = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+      const loc = gl.getAttribLocation(prog, 'aPos');
+      gl.enableVertexAttribArray(loc);
+      gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+
+      const fbo = gl.createFramebuffer();
+      const fboTex = [gl.createTexture(), gl.createTexture(), gl.createTexture(), gl.createTexture()];
+      const state = {
+        gl,
+        prog,
+        fbo,
+        fboTex,
+        uTime: gl.getUniformLocation(prog, 'uTime'),
+        uIters: gl.getUniformLocation(prog, 'uIters'),
+        uScale: gl.getUniformLocation(prog, 'uScale')
+      };
+      rebuildFBO(state, canvas.width, canvas.height);
+
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.ONE, gl.ONE);
+
+      canvas.addEventListener('webglcontextlost', (e) => {
+        e.preventDefault();
+        setStatus('WebGL 上下文丢失（负载过高触发系统保护），请适当下调遍数/分辨率', true);
+        stop();
+      });
+
+      return state;
+    }
+
+    async function initWebGPU() {
+      if (!('gpu' in navigator)) return null;
+      const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
+      if (!adapter) return null;
+      const device = await adapter.requestDevice();
+      device.lost.then((info) => {
+        if (running) {
+          wgStat.textContent = '设备重置';
+          setStatus('WebGPU 设备重置: ' + (info.message || info.reason), true);
+        }
+      });
+
+      const ELEMENTS = 1024 * 1024; // 1M vec4<f32> = 16MB 显存缓冲
+      const storageBuf = device.createBuffer({
+        size: ELEMENTS * 16,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
+      });
+      const paramBuf = device.createBuffer({
+        size: 16,
+        usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
+      });
+
+      const module = device.createShaderModule({
+        code: `
+          struct Params { iters: u32, seed: f32 };
+          @group(0) @binding(0) var<storage, read_write> buf: array<vec4<f32>>;
+          @group(0) @binding(1) var<uniform> params: Params;
+
+          @compute @workgroup_size(256)
+          fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+            let idx = gid.x;
+            if (idx >= arrayLength(&buf)) { return; }
+            var a0 = buf[idx] + vec4<f32>(params.seed * 1e-6, 0.1, 0.2, 0.3);
+            var a1 = a0 * 1.01 + vec4<f32>(0.1, 0.2, 0.3, 0.4);
+            var a2 = a0 * 1.02 + vec4<f32>(0.5, 0.6, 0.7, 0.8);
+            var a3 = a0 * 1.03 + vec4<f32>(0.9, 1.0, 1.1, 1.2);
+            var a4 = a0 * 1.04 + vec4<f32>(1.3, 1.4, 1.5, 1.6);
+            var a5 = a0 * 1.05 + vec4<f32>(1.7, 1.8, 1.9, 2.0);
+            var a6 = a0 * 1.06 + vec4<f32>(2.1, 2.2, 2.3, 2.4);
+            var a7 = a0 * 1.07 + vec4<f32>(2.5, 2.6, 2.7, 2.8);
+            let m = vec4<f32>(0.9999981, 0.9999983, 0.9999985, 0.9999987);
+            let c = vec4<f32>(0.0000019, 0.0000017, 0.0000015, 0.0000013);
+            for (var i: u32 = 0u; i < params.iters; i = i + 1u) {
+              a0 = fma(a0, m, c);
+              a1 = fma(a1, m, c);
+              a2 = fma(a2, m, c);
+              a3 = fma(a3, m, c);
+              a4 = fma(a4, m, c);
+              a5 = fma(a5, m, c);
+              a6 = fma(a6, m, c);
+              a7 = fma(a7, m, c);
+            }
+            buf[idx] = (a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7) * 0.125;
+          }
+        `
+      });
+
+      const pipeline = device.createComputePipeline({
+        layout: 'auto',
+        compute: { module, entryPoint: 'main' }
+      });
+
+      const bindGroup = device.createBindGroup({
+        layout: pipeline.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: storageBuf } },
+          { binding: 1, resource: { buffer: paramBuf } }
+        ]
+      });
+
+      return { device, pipeline, bindGroup, paramBuf, workgroups: ELEMENTS / 256, elements: ELEMENTS };
+    }
+
+    async function pumpWebGPU() {
+      try {
+        if (!wgState) wgState = await initWebGPU();
+        if (!wgState) {
+          wgStat.textContent = window.isSecureContext ? '不支持(走WebGL2)' : '需HTTPS(走WebGL2)';
+          return;
+        }
+        const { device, pipeline, bindGroup, paramBuf, workgroups, elements } = wgState;
+        const paramBufData = new ArrayBuffer(16);
+        const u32View = new Uint32Array(paramBufData);
+        const f32View = new Float32Array(paramBufData);
+
+        const submitOne = (seed) => {
+          const iters = Number(wgItersInput.value);
+          u32View[0] = iters;
+          f32View[1] = seed;
+          device.queue.writeBuffer(paramBuf, 0, paramBufData);
+          const enc = device.createCommandEncoder();
+          const pass = enc.beginComputePass();
+          pass.setPipeline(pipeline);
+          pass.setBindGroup(0, bindGroup);
+          pass.dispatchWorkgroups(workgroups);
+          pass.end();
+          device.queue.submit([enc.finish()]);
+          return iters * elements * 64; // 8 vec4 * 2 ops * 4 lanes = 64 FLOPs/iter
+        };
+
+        let seed = 1;
+        // 真双缓冲排队：先绑定上一批的完成事件，再提交下一批，GPU 队列永不空转
+        let pendingFlops = submitOne(seed++);
+        let pendingDone = device.queue.onSubmittedWorkDone();
+        while (running && webgpuEnable.checked) {
+          const nextFlops = submitOne(seed++);
+          const nextDone = device.queue.onSubmittedWorkDone();
+          await pendingDone;
+          wgFlops += pendingFlops;
+          wgDispatches++;
+          pendingFlops = nextFlops;
+          pendingDone = nextDone;
+        }
+      } catch (err) {
+        wgStat.textContent = '错误';
+        setStatus('WebGPU 异常: ' + err.message, true);
+      }
+    }
+
+    function renderLoop(now) {
+      if (!running || !webglEnable.checked || !glState) return;
+      const { gl, prog, fbo, uTime, uIters, uScale } = glState;
+      const draws = Number(glDrawsInput.value);
+      const iters = Number(glItersInput.value);
+
+      gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+      gl.viewport(0, 0, canvas.width, canvas.height);
+      gl.clearColor(0, 0, 0, 1);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+      gl.useProgram(prog);
+      gl.uniform1i(uIters, iters);
+      gl.uniform1f(uScale, 1.0 / draws);
+
+      for (let i = 0; i < draws; i++) {
+        gl.uniform1f(uTime, now * 0.001 + i * 0.07);
+        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      }
+
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, fbo);
+      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
+      gl.readBuffer(gl.COLOR_ATTACHMENT0);
+      gl.blitFramebuffer(0, 0, canvas.width, canvas.height, 0, 0, canvas.width, canvas.height, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+
+      frameCount++;
+      rafId = requestAnimationFrame(renderLoop);
+    }
+
+    function start() {
+      if (running) return;
+      if (!cpuEnable.checked && !webgpuEnable.checked && !webglEnable.checked) {
+        setStatus('请至少勾选一项压测引擎', true);
+        return;
+      }
+
+      running = true;
+      cpuFlops = 0;
+      wgFlops = 0;
+      wgDispatches = 0;
+      frameCount = 0;
+      startTime = performance.now();
+      startBtn.disabled = true;
+      extremeBtn.disabled = true;
+      stopBtn.disabled = false;
+      setStatus('全引擎压测运行中…');
+
+      if (cpuEnable.checked) {
+        if (typeof Worker === 'undefined') {
+          setStatus('当前环境不支持 Web Worker（请用 Safari 通过 HTTP 打开）', true);
+        } else {
+          workerBlobUrl = URL.createObjectURL(new Blob([workerCode], { type: 'application/javascript' }));
+          const count = Number(threadsInput.value);
+          for (let i = 0; i < count; i++) {
+            const w = new Worker(workerBlobUrl);
+            w.onmessage = (e) => {
+              cpuFlops += e.data[0];
+              sink += e.data[1];
+              cpuModeTag = e.data[2] ? 'SIMD' : 'JS';
+            };
+            workers.push(w);
+          }
+        }
+      }
+
+      if (webgpuEnable.checked) {
+        wgStat.textContent = '启动中…';
+        pumpWebGPU();
+      } else {
+        wgStat.textContent = '已关闭';
+      }
+
+      if (webglEnable.checked) {
+        try {
+          if (!glState) glState = initGL();
+          if (!glState) {
+            setStatus('WebGL2 初始化失败', true);
+          } else {
+            rafId = requestAnimationFrame(renderLoop);
+          }
+        } catch (err) {
+          setStatus('WebGL2 错误: ' + err.message, true);
+        }
+      }
+
+      statTimer = setInterval(() => {
+        const elapsed = Math.max(1, Math.floor((performance.now() - startTime) / 1000));
+        cpuStat.textContent = (cpuFlops / 1e9).toFixed(1) + ' GFLOPS' + (cpuModeTag ? ` (${cpuModeTag})` : '');
+        if (webgpuEnable.checked && wgDispatches > 0) {
+          wgStat.textContent = (wgFlops / 1e9).toFixed(0) + ` GF/s (${wgDispatches}/s)`;
+        }
+        fpsStat.textContent = frameCount + ' FPS';
+        timeStat.textContent = elapsed + 's';
+        cpuFlops = 0;
+        wgFlops = 0;
+        wgDispatches = 0;
+        frameCount = 0;
+      }, 1000);
+    }
+
+    function stop() {
+      running = false;
+      startBtn.disabled = false;
+      extremeBtn.disabled = false;
+      stopBtn.disabled = true;
+      cancelAnimationFrame(rafId);
+      clearInterval(statTimer);
+      for (const w of workers) w.terminate();
+      workers = [];
+      if (workerBlobUrl) {
+        URL.revokeObjectURL(workerBlobUrl);
+        workerBlobUrl = null;
+      }
+      cpuStat.textContent = '0 GFLOPS';
+      if (webgpuEnable.checked) wgStat.textContent = '待机';
+      fpsStat.textContent = '0 FPS';
+      if (statusEl.textContent === '全引擎压测运行中…') setStatus('已停止');
+    }
+
+    extremeBtn.addEventListener('click', () => {
+      cpuEnable.checked = true;
+      webgpuEnable.checked = true;
+      webglEnable.checked = true;
+      threadsInput.value = 16; threadsVal.textContent = '16';
+      wgItersInput.value = 1024; wgItersVal.textContent = '1024';
+      gpuResSelect.value = '3840x2160'; applyRes();
+      glDrawsInput.value = 16; glDrawsVal.textContent = '16';
+      glItersInput.value = 512; glItersVal.textContent = '512';
+      start();
+    });
+
+    startBtn.addEventListener('click', start);
+    stopBtn.addEventListener('click', stop);
+  </script>
+</body>
+</html>
